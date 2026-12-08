@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "radstack"
+version = "2.22.0"
+description = "Layered data-quality anomaly detection: deterministic gates (rules) over split-conformal slice monitoring with rolling calibration."
+readme = "README.md"
+license = { text = "Apache-2.0" }
+authors = [{ name = "Sai Harsha Vinay Kudikala (independent researcher)" }]
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.24", "pandas>=1.5"]
+
+[project.optional-dependencies]
+dev = ["pytest>=7"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
