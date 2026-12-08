@@ -4,6 +4,8 @@
 
 It uses classical statistics only — deterministic rule gates plus split-conformal slice monitoring with rolling calibration. There are no machine-learning models inside: no training, no embeddings, no black box. Every alert can be traced to a named check, a measured value, and a threshold or a p-value.
 
+Among open-source data-quality libraries, radstack is — to our knowledge — the first to pair zero-ML, reference-window classical statistics and slice-and-column fault attribution with explicit, publicly benchmarked false-alarm rates (including documented failure modes) on held-out datasets.
+
 ## Install
 
 Requires Python 3.10+ and depends only on `numpy` and `pandas`.
@@ -67,6 +69,10 @@ See `SPEC-CURRENT.md` for the full design: what each layer guarantees, how the a
 - It does not reconcile two copies of the same data (that is what balancing/reconciliation controls are for — a different, complementary layer).
 - It cannot see defects that leave every monitored distribution unchanged, and slices smaller than the minimum support sizes (by default 50–100 rows, depending on the check) cannot carry slice-level findings.
 - It does not fix data. It reports; remediation is your pipeline's job.
+
+## What the clean-alert budget is measured over
+
+The budget is a **per-batch** rate (per scored frame, in single-dataset mode): a batch counts as one clean alert if *any* finding from either layer fires on it. It is not a per-check or per-slice rate, so running more checks does not silently multiply the false-alarm rate. Within a batch, the statistical layer's p-values are max-T adjusted across its whole family of slice statistics, and the gates' thresholds are calibrated at fit time so that each gate family's any-fire rate sits at its share of the budget. Every clean rate quoted below is this same quantity: the fraction of clean scored batches (or frames) on which anything fired.
 
 ## How well does it work? (honest evaluation summary)
 
