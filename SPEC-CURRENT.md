@@ -1,4 +1,4 @@
-# SPEC-CURRENT — radstack as it stands (v2.24.0, 2026-12-15)
+# SPEC-CURRENT — radstack as it stands (v2.25.0, 2026-12-15)
 
 This file is the consolidated current-state design of radstack:
 one coherent description of the system as shipped in v2.1.0
@@ -1565,7 +1565,7 @@ on the round-3 EGM drift report). Shared fixtures:
 
 ## 15. Version map
 
-v2.23 insurance guards (opt-in) -> v2.24 accumulation monitor (opt-in, §16, tests/test_accumulation.py).
+v2.23 insurance guards (opt-in) -> v2.24 accumulation monitor (opt-in, §16, tests/test_accumulation.py) -> v2.25 optional monitored column / auto-monitor mode (§17, tests/test_v39_optional_target.py).
 
 
 v0.1 gates + BH Layer 2 (SPEC §§1–8) → v0.2 budgeting and
@@ -1662,3 +1662,71 @@ v2.23 was the insurance thin-slice guards + winsorise opt-out
 accumulation. Do not claim swap, small segments, duplicates,
 exposure-adjusted frequency, other portfolios, or longer
 horizons.
+
+
+## 17. Optional monitored column: auto-monitor mode (v2.25)
+
+`target_col` is optional (default `None`). Plain docs call it
+the "monitored column, optional"; the parameter name is kept
+for compatibility and is not a prediction label.
+
+- Named column: behaviour is unchanged on the paths covered
+  by a golden snapshot (window and temporal findings, p-values,
+  calibration record, warnings; byte-identical before/after)
+  plus the existing suite. The snapshot does not cover
+  admit()/drift-guard state, update() recalibration,
+  e-detector/ACI/start-up paths, swap findings, or explicit
+  guard/winsorise variants; those rely on the suite. Guard
+  defaults stay off unless explicit; winsorisation stays the
+  legacy global rule.
+- No column named: Layer 2 monitors every eligible numeric
+  column inside each slice. The family is all eligible
+  (slice, column) slice_mean statistics plus slice_volume,
+  calibrated jointly by the same single-step max-T rule with
+  one shared row resample per calibration window, so
+  cross-column correlation is priced. No per-column calibration
+  and no BH layer on top. Findings name slice and column;
+  `ScoreReport.flagged_slice_columns` lists flagged pairs.
+- Eligibility is decided at fit and frozen: ID-like
+  (integer-valued, unique ratio >= 0.9), exactly constant,
+  >50% missing, duplicate-key and non-numeric columns are
+  excluded, recorded in `excluded_columns_`, the calibration
+  record and a score warning. `monitor_cols` / `exclude_cols`
+  override (mutually exclusive; error if a column is named).
+  Time-ordered columns must be excluded by the caller.
+- Guards default on in auto mode only
+  (30 / 50 / 25 / 5.0), per slice-column, with support counted
+  on non-null values of that column. Explicit values win.
+- Winsorisation in auto mode: count-like columns
+  (integer-valued, non-negative, <= 20 distinct reference
+  values) are never clipped; other columns clip at frozen
+  [0.001, 0.999] reference quantiles when at least 1,000 finite
+  values exist. `slice_mean_winsorise` also accepts a
+  per-column mapping. Clip decisions are in the calibration
+  record. An argmax-share diagnostic warns if one statistic
+  attains the family maximum in >25% of calibration windows.
+- Scope limits in v1: auto mode is window mode only.
+  `batch_col` at fit raises `ValueError`; `admit()` raises
+  `NotImplementedError`; `update()` is allowed. Temporal,
+  e-detector, ACI and start-up paths need a named column.
+  CLI/backtest still require a named column. A monitored
+  column absent at score warns by name; a brand-new column at
+  score is the pre-existing KeyError, unchanged.
+- Accumulation: `AccumulationMonitor` keys are slice strings
+  with a named column and (slice, column) tuples in auto mode
+  (`key_kind` on the report). Threshold stays 0.001; fed
+  p-values are already max-T adjusted over the full family.
+- Measured (freMTPL2, Area, 10,000-policy batches, fresh
+  splits, seed base 20290315, pre-registered bars): seven
+  columns monitored, IDpol excluded automatically, family 47
+  eligible statistics, argmax share max 3.6%. Clean Layer-2
+  any-flag 11/2010 batches (0.55%), clean accumulation alarms
+  0/201, doubling caught naming (E, ClaimNb) in 201/201 first
+  batches, wrong first alarm 0/374, non-mover flagged keys
+  0.004 per batch. Sustained +40%: single batch 36.8%,
+  accumulation 48.3% by batch 3 and 70.2% by batch 5,
+  median 3 — below the pre-registered 60%/80% floors and the
+  named-column 79.6%/93.0%. Product line: auto mode for
+  discovery, name the column for sustained monitoring. Fit
+  93s vs 81s named-column on split 0; score 0.036s vs
+  0.031s per 10,000-policy batch.

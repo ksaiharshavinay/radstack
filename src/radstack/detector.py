@@ -138,6 +138,7 @@ deferrals since fit, so the gate's engagement is traceable.
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Mapping
 
 import numpy as np
 import pandas as pd
@@ -265,7 +266,8 @@ def _weighted_theil_sen(ts: np.ndarray, xs: np.ndarray,
 
 
 class LayeredDetector:
-    def __init__(self, partition_col: str, target_col: str,
+    def __init__(self, partition_col: str,
+                 target_col: str | None = None,
                  alpha: float = 0.01,
                  window_size: int = 10_000,
                  n_windows: int = 2000,
@@ -300,16 +302,16 @@ class LayeredDetector:
                  # rows not at the modal row value, so continuous
                  # targets count all rows and binary targets count
                  # the minority class.
-                 l2_min_cal_events: float = 0,
-                 l2_min_frame_rows: float = 0,
-                 l2_min_frame_events: float = 0,
-                 l2_max_tail_ratio: float | None = None,
+                 l2_min_cal_events: float | None = None,
+                 l2_min_frame_rows: float | None = None,
+                 l2_min_frame_events: float | None = None,
+                 l2_max_tail_ratio: float | None | str = "auto",
                  # Opt-out of A26 reference winsorisation of
                  # slice_mean. Default True (shipped behaviour).
                  # Count targets: the [0.001,0.999] clip can sit
                  # at 2 claims and truncate legitimate count
                  # magnitude (freMTPL2 ClaimNb, 2026-12-14).
-                 slice_mean_winsorise: bool = True,
+                 slice_mean_winsorise=True,
                  # --- v0.4: temporal Layer-2 mode + admission (SPEC §9-A12) ---
                  temporal_min_batches: int = 8,
                  temporal_window: int = 60,
@@ -515,9 +517,35 @@ class LayeredDetector:
                  # Opt-in: measured trade-off in EVAL-V09 — halves
                  # cold-start absorption, breaks the calendar
                  # bound on trending streams. Default off.
-                 experimental_drift_guard_head_start: bool = False):
+                 experimental_drift_guard_head_start: bool = False,
+                 # --- v2.25: optional monitored column ---
+                 # At the end of the signature so positional
+                 # target-given calls keep their meaning.
+                 monitor_cols=None, exclude_cols=None):
         self.partition_col = partition_col
         self.target_col = target_col
+        if monitor_cols is not None and exclude_cols is not None:
+            raise ValueError(
+                "monitor_cols and exclude_cols are mutually exclusive")
+        if target_col is not None and (
+                monitor_cols is not None or exclude_cols is not None):
+            raise ValueError(
+                "monitor_cols/exclude_cols only apply when "
+                "target_col is None (auto-monitor mode)")
+        self.monitor_cols = (tuple(monitor_cols)
+                             if monitor_cols is not None else None)
+        self.exclude_cols = (tuple(exclude_cols)
+                             if exclude_cols is not None else None)
+        if isinstance(slice_mean_winsorise, Mapping) and \
+                target_col is not None and \
+                set(slice_mean_winsorise) - {target_col}:
+            raise ValueError(
+                "slice_mean_winsorise mapping may name only the "
+                "target column when target_col is given")
+        self.monitored_columns_: list[str] = []
+        self.excluded_columns_: dict[str, str] = {}
+        self._monitored_cols: list[str] = []
+        self._slice_mean_clips: dict = {}
         self.alpha = alpha
         self.window_size = window_size
         self.n_windows = n_windows
@@ -539,15 +567,24 @@ class LayeredDetector:
         self.centre_kappa = centre_kappa
         self.l2_min_slice_rows = l2_min_slice_rows
         self.l2_max_atom = l2_max_atom
-        if min(l2_min_cal_events, l2_min_frame_rows,
-               l2_min_frame_events) < 0:
-            raise ValueError("l2 event/frame floors must be >= 0")
-        if l2_max_tail_ratio is not None and l2_max_tail_ratio <= 0:
-            raise ValueError("l2_max_tail_ratio must be > 0 or None")
-        self.l2_min_cal_events = l2_min_cal_events
-        self.l2_min_frame_rows = l2_min_frame_rows
-        self.l2_min_frame_events = l2_min_frame_events
-        self.l2_max_tail_ratio = l2_max_tail_ratio
+        _auto = target_col is None
+        # Mode-resolved guard defaults (Opus design B7): legacy
+        # target mode unchanged (guards off unless explicit);
+        # auto mode defaults to the measured insurance guard set.
+        _g = {"l2_min_cal_events": (l2_min_cal_events, 30 if _auto else 0),
+              "l2_min_frame_rows": (l2_min_frame_rows, 50 if _auto else 0),
+              "l2_min_frame_events": (l2_min_frame_events,
+                                      25 if _auto else 0)}
+        for _k, (_v, _d) in _g.items():
+            if _v is not None and _v < 0:
+                raise ValueError("l2 event/frame floors must be >= 0")
+            setattr(self, _k, _d if _v is None else _v)
+        if l2_max_tail_ratio == "auto":
+            self.l2_max_tail_ratio = 5.0 if _auto else None
+        else:
+            if l2_max_tail_ratio is not None and l2_max_tail_ratio <= 0:
+                raise ValueError("l2_max_tail_ratio must be > 0 or None")
+            self.l2_max_tail_ratio = l2_max_tail_ratio
         self.slice_mean_winsorise = slice_mean_winsorise
         self._fit_has_batches = False
         self.temporal_min_batches = temporal_min_batches
@@ -761,6 +798,124 @@ class LayeredDetector:
         total = max(self.clean_budget - self.alpha, 0.001)
         return {fam: total * w for fam, w in _FAMILY_WEIGHTS.items()}
 
+    # ------------------------------------------------- monitored cols
+    @property
+    def _auto_mode(self) -> bool:
+        return self.target_col is None
+
+    def _resolve_monitored(self, frame) -> None:
+        """Resolve monitored columns at fit, freeze eligibility.
+
+        Target mode: exactly [target_col] (legacy). Auto mode:
+        all eligible numeric columns; excluded columns recorded
+        with reasons. monitor_cols forces inclusion (numeric
+        only); exclude_cols removes named columns."""
+        if self.target_col is not None:
+            if self.target_col not in frame.numeric:
+                raise ValueError(
+                    f"target column {self.target_col!r} must be numeric")
+            self._monitored_cols = [self.target_col]
+            self.monitored_columns_ = [self.target_col]
+            self.excluded_columns_ = {}
+            return
+        excluded: dict[str, str] = {}
+        for name in frame.categorical:
+            excluded[name] = "non-numeric (Layer 1 gates only)"
+        if self.monitor_cols is not None:
+            bad = [c for c in self.monitor_cols
+                   if c not in frame.numeric]
+            if bad:
+                raise ValueError(
+                    f"monitor_cols must be numeric columns: {bad}")
+            self._monitored_cols = list(self.monitor_cols)
+            self.monitored_columns_ = list(self.monitor_cols)
+            for name in frame.numeric:
+                if name not in self._monitored_cols:
+                    excluded[name] = "not in monitor_cols"
+            self.excluded_columns_ = {
+                k: v for k, v in excluded.items()
+                if k not in self._monitored_cols}
+            return
+        dup_keys = set(self.duplicate_keys or ())
+        excl = set(self.exclude_cols or ())
+        unknown_excl = excl - set(frame.numeric) - set(frame.categorical)
+        if unknown_excl:
+            raise ValueError(
+                f"exclude_cols not in dataframe: {sorted(unknown_excl)}")
+        monitored = []
+        for name, values in frame.numeric.items():
+            if name in excl:
+                excluded[name] = "excluded by exclude_cols"
+                continue
+            if name in dup_keys:
+                excluded[name] = "duplicate key column (identity, not a measurement)"
+                continue
+            finite = values[np.isfinite(values)]
+            if len(finite) == 0:
+                excluded[name] = "no finite reference values"
+                continue
+            if len(finite) < 0.5 * len(values):
+                excluded[name] = "missing in more than 50% of reference rows"
+                continue
+            distinct = np.unique(finite)
+            if len(distinct) <= 1:
+                excluded[name] = "constant in reference"
+                continue
+            integer_valued = bool(np.all(finite == np.round(finite)))
+            if integer_valued and len(distinct) >= 0.9 * len(finite):
+                excluded[name] = ("ID-like: integer-valued with "
+                                  "unique ratio >= 0.9")
+                continue
+            monitored.append(name)
+        if not monitored:
+            raise ValueError(
+                "no eligible numeric columns to monitor; excluded: "
+                + "; ".join(f"{k}: {v}" for k, v in excluded.items()))
+        self._monitored_cols = monitored
+        self.monitored_columns_ = list(monitored)
+        self.excluded_columns_ = excluded
+
+    def _clip_for_column(self, name, values):
+        """Frozen winsorisation bounds for one monitored column."""
+        flag = self.slice_mean_winsorise
+        if isinstance(flag, Mapping):
+            if name in flag:
+                if not flag[name]:
+                    return None
+            elif not self._auto_mode:
+                return None
+            # unlisted auto column: fall through to auto rule
+        elif not flag:
+            return None
+        finite = values[np.isfinite(values)]
+        if self._auto_mode and not (
+                isinstance(flag, Mapping) and flag.get(name)):
+            # Count-like columns are never clipped in auto mode:
+            # the [0.001,0.999] clip can sit inside the mass
+            # (ClaimNb clip at 2 claims). Legacy target mode
+            # keeps the global bool exactly.
+            if (len(finite) and finite.min() >= 0
+                    and np.all(finite == np.round(finite))
+                    and len(np.unique(finite)) <= 20):
+                return None
+        if len(finite) >= 1000:
+            lo, hi = np.quantile(finite, [0.001, 0.999])
+            return (float(lo), float(hi))
+        return None
+
+    @property
+    def _l1_monitored_arg(self):
+        # Layer-1 calibration ignores slice_mean; in auto mode
+        # pass no monitored columns to avoid slices x columns
+        # means in every ladder window. Legacy exact.
+        return [] if self._auto_mode else [self.target_col]
+
+    def _l2_stats(self, frame):
+        """Single helper for every Layer-2 statistic call (B1)."""
+        return slice_mean_volume(
+            frame, self._slice_labels, self._monitored_cols,
+            self.min_slice_rows, clip=self._slice_mean_clips)
+
     # ------------------------------------------------------------ fit
 
     def fit(self, reference_df: pd.DataFrame,
@@ -771,6 +926,11 @@ class LayeredDetector:
         # Layer 1 and the A11 anchor see exactly the frame they saw
         # in v0.2/v0.3; the labels are kept aside for the batch
         # series.
+        if batch_col is not None and self._auto_mode:
+            raise ValueError(
+                "batch_col (temporal mode) is not supported when "
+                "target_col is None in v1; name a monitored "
+                "column for temporal monitoring")
         batch_labels: np.ndarray | None = None
         if batch_col is not None:
             if batch_col not in reference_df.columns:
@@ -778,8 +938,7 @@ class LayeredDetector:
             batch_labels = reference_df[batch_col].astype(str).to_numpy()
             reference_df = reference_df.drop(columns=[batch_col])
         frame = self._frame(reference_df)
-        if self.target_col not in frame.numeric:
-            raise ValueError(f"target column {self.target_col!r} must be numeric")
+        self._resolve_monitored(frame)
         self._slice_labels = sorted(set(frame.slices.tolist()))
         self._meta = build_meta(frame, self._slice_labels)
         self._robust = robust_baselines(frame, self._slice_labels,
@@ -860,20 +1019,12 @@ class LayeredDetector:
         # and frozen thereafter (rolling recalibration reuses
         # them; the statistic's definition must not drift with
         # the buffer).
-        _tv = frame.numeric[self.target_col]
-        _tv = _tv[np.isfinite(_tv)]
-        if self.slice_mean_winsorise and len(_tv) >= 1000:
-            _lo, _hi = np.quantile(_tv, [0.001, 0.999])
-            self._slice_mean_clip = (float(_lo), float(_hi))
-        else:
-            # Below 1,000 finite reference values the
-            # [0.001, 0.999] quantiles are (near) the sample
-            # range, not a tail estimate — winsorising there
-            # damps ordinary shifts (heart D-A, EVAL-V16).
-            # The raw mean stands, with its exposure, as
-            # at v1.5. The gate is an empirical threshold
-            # from that one failure (A26 item 1).
-            self._slice_mean_clip = None
+        self._slice_mean_clips = {
+            col: self._clip_for_column(col, frame.numeric[col])
+            for col in self._monitored_cols}
+        self._slice_mean_clip = (
+            self._slice_mean_clips.get(self.target_col)
+            if self.target_col is not None else None)
         self._buffer_cap = len(frame)
         self._updates_since_cal = 0
         self._score_counter = 0
@@ -971,11 +1122,11 @@ class LayeredDetector:
                     sub = frame.take(idx)
                     st = compute_stats(
                         sub, self._meta, self._slice_labels,
-                        self.target_col, self.min_slice_rows,
+                        self._l1_monitored_arg, self.min_slice_rows,
                         psi_min_slice_rows=self.psi_min_slice_rows,
                         median_min_slice_rows=self.median_min_slice_rows,
                         dup_min_slice_rows=self.dup_min_slice_rows,
-                        slice_mean_clip=self._slice_mean_clip)
+                        slice_mean_clip=self._slice_mean_clips)
                     # v2.12 (SPEC §9-A43 item 5): with
                     # season-matching on, each fit batch
                     # is priced through its own class, so
@@ -1351,7 +1502,7 @@ class LayeredDetector:
         for g in batch_groups:
             bf = frame.take(g)
             st = compute_stats(
-                bf, self._meta, self._slice_labels, self.target_col,
+                bf, self._meta, self._slice_labels, self._l1_monitored_arg,
                 self.min_slice_rows,
                 psi_min_slice_rows=self.psi_min_slice_rows,
                 median_min_slice_rows=self.median_min_slice_rows,
@@ -1519,7 +1670,7 @@ class LayeredDetector:
                 idx = g[rng.choice(len(g), size=size, replace=True)]
             wf = frame.take(idx)
             st = compute_stats(wf, self._meta, self._slice_labels,
-                               self.target_col, self.min_slice_rows,
+                               self._l1_monitored_arg, self.min_slice_rows,
                                psi_min_slice_rows=self.psi_min_slice_rows,
                                median_min_slice_rows=self.median_min_slice_rows,
                                dup_min_slice_rows=self.dup_min_slice_rows)
@@ -1689,11 +1840,13 @@ class LayeredDetector:
         the slice/target arrays — 2000 windows of the full statistic
         set would be wasted work (SPEC §9-A5)."""
         rng = np.random.default_rng(self.seed + 23)
-        target_arr = self._buffer.numeric[self.target_col]
-        if self._slice_mean_clip is not None:
-            target_arr = np.clip(target_arr, self._slice_mean_clip[0],
-                                 self._slice_mean_clip[1])
-        finite = np.isfinite(target_arr)
+        cols = []
+        for col in self._monitored_cols:
+            arr = self._buffer.numeric[col]
+            clip = self._slice_mean_clips.get(col)
+            if clip is not None:
+                arr = np.clip(arr, clip[0], clip[1])
+            cols.append((col, arr, np.isfinite(arr)))
         code_of = {s: i for i, s in enumerate(self._slice_labels)}
         codes = np.array([code_of[s] for s in self._buffer.slices])
         n_slices = len(self._slice_labels)
@@ -1703,17 +1856,19 @@ class LayeredDetector:
             idx = self._window_indices(n, rng)
             c = codes[idx]
             counts = np.bincount(c, minlength=n_slices).astype(float)
-            f = finite[idx]
-            fc = np.bincount(c[f], minlength=n_slices).astype(float)
-            sums = np.bincount(c[f], weights=target_arr[idx][f],
-                               minlength=n_slices)
             for i, s in enumerate(self._slice_labels):
                 per_key.setdefault(("slice_volume", s, None), []).append(
                     counts[i] / len(idx))
-                per_key.setdefault(("slice_mean", s, self.target_col),
-                                   []).append(
-                    float(sums[i] / fc[i])
-                    if fc[i] >= self.min_slice_rows else float("nan"))
+            for col, arr, finite in cols:
+                f = finite[idx]
+                fc = np.bincount(c[f], minlength=n_slices).astype(float)
+                sums = np.bincount(c[f], weights=arr[idx][f],
+                                   minlength=n_slices)
+                for i, s in enumerate(self._slice_labels):
+                    per_key.setdefault(("slice_mean", s, col),
+                                       []).append(
+                        float(sums[i] / fc[i])
+                        if fc[i] >= self.min_slice_rows else float("nan"))
         return {k: np.array(v) for k, v in per_key.items()}
 
     def _compute_l2_anchor(self, windows: dict[tuple, np.ndarray]
@@ -1728,7 +1883,7 @@ class LayeredDetector:
         n_buf = len(buf)
         anchor: dict[tuple, dict] = {}
         for key, arr in windows.items():
-            stat, s, _ = key
+            stat, s, col = key
             a = arr[np.isfinite(arr)]
             slice_rows = int((buf.slices == s).sum())
             if len(a) == 0:
@@ -1745,20 +1900,21 @@ class LayeredDetector:
                 sigma_centre = float(np.sqrt(
                     self.centre_kappa * p * (1.0 - p) / max(n_buf, 1)))
             else:
-                v = buf.numeric[self.target_col][buf.slices == s]
+                v = buf.numeric[col][buf.slices == s]
                 v = v[np.isfinite(v)]
-                if self._slice_mean_clip is not None:
-                    # The monitored quantity is the winsorised
-                    # mean (A26); its centre uncertainty is the
-                    # winsorised values' variance.
-                    v = np.clip(v, self._slice_mean_clip[0],
-                                self._slice_mean_clip[1])
+                _clip = self._slice_mean_clips.get(col)
+                if _clip is not None:
+                    v = np.clip(v, _clip[0], _clip[1])
                 sigma_centre = float(np.sqrt(
                     self.centre_kappa * np.var(v, ddof=1) / len(v))) \
                     if len(v) >= 2 else 0.0
+            support_rows = slice_rows
+            if self._auto_mode and stat == "slice_mean":
+                support_rows = int(np.isfinite(
+                    buf.numeric[col][buf.slices == s]).sum())
             reason = None
-            if slice_rows < self.l2_min_slice_rows:
-                reason = (f"slice support {slice_rows} < "
+            if support_rows < self.l2_min_slice_rows:
+                reason = (f"slice support {support_rows} < "
                           f"l2_min_slice_rows {self.l2_min_slice_rows}")
             elif atom > self.l2_max_atom:
                 reason = (f"degenerate calibration distribution "
@@ -1770,15 +1926,18 @@ class LayeredDetector:
                     or self.l2_min_frame_rows > 0
                     or self.l2_min_frame_events > 0
                     or self.l2_max_tail_ratio is not None):
-                v_all = buf.numeric[self.target_col][buf.slices == s]
+                v_all = buf.numeric[col][buf.slices == s]
                 v_all = v_all[np.isfinite(v_all)]
                 if len(v_all):
                     _, cnts = np.unique(v_all, return_counts=True)
                     row_atom = float(cnts.max() / len(v_all))
                 else:
                     row_atom = 1.0
-                cal_events = slice_rows * (1.0 - row_atom)
-                frame_rows = (slice_rows / max(n_buf, 1)) * self.window_size
+                cal_events = (len(v_all) if self._auto_mode
+                              else slice_rows) * (1.0 - row_atom)
+                frame_base = (len(v_all) if self._auto_mode
+                              else slice_rows)
+                frame_rows = (frame_base / max(n_buf, 1)) * self.window_size
                 frame_events = frame_rows * (1.0 - row_atom)
                 if (self.l2_min_cal_events > 0
                         and cal_events < self.l2_min_cal_events):
@@ -1839,6 +1998,15 @@ class LayeredDetector:
             dev = np.where(np.isfinite(arr), dev, -np.inf)
             t[:, j] = dev / info["scale"]
         maxima = t.max(axis=1) if keys else np.full(w, -np.inf)
+        if keys and np.isfinite(maxima).any():
+            argmax = np.argmax(
+                np.where(np.isfinite(t), t, -np.inf), axis=1)
+            finite_max = np.isfinite(maxima)
+            self._l2_argmax_share = {
+                str(k): float(np.mean(argmax[finite_max] == j))
+                for j, k in enumerate(keys)}
+        else:
+            self._l2_argmax_share = {}
         return {"keys": keys, "centres": centres, "maxima": maxima,
                 "windows": int(w)}
 
@@ -1868,6 +2036,22 @@ class LayeredDetector:
         temporal = self._temporal
         self.layer2_calibration_["mode"] = (
             "temporal" if temporal is not None else "window")
+        if self._auto_mode:
+            self.layer2_calibration_["monitored_columns"] = list(
+                self.monitored_columns_)
+            self.layer2_calibration_["excluded_columns"] = dict(
+                self.excluded_columns_)
+            self.layer2_calibration_["slice_mean_clips"] = {
+                col: ({"lo": c[0], "hi": c[1],
+                       "quantiles": [0.001, 0.999]} if c else None)
+                for col, c in self._slice_mean_clips.items()}
+            self.layer2_calibration_["guard_defaults"] = {
+                "l2_min_cal_events": self.l2_min_cal_events,
+                "l2_min_frame_rows": self.l2_min_frame_rows,
+                "l2_min_frame_events": self.l2_min_frame_events,
+                "l2_max_tail_ratio": self.l2_max_tail_ratio}
+            self.layer2_calibration_["argmax_share"] = dict(
+                getattr(self, "_l2_argmax_share", {}) or {})
         if temporal is not None:
             fit = self._temporal_fit or {"keys": [], "per_key": {},
                                          "excluded": {}, "draws": 0,
@@ -1944,8 +2128,8 @@ class LayeredDetector:
                 idx = np.sort(rng.choice(idx, size=self.window_size,
                                          replace=False))
             series.append((pos, slice_mean_volume(
-                frame.take(idx), self._slice_labels, self.target_col,
-                self.min_slice_rows, clip=self._slice_mean_clip)))
+                frame.take(idx), self._slice_labels, self._monitored_cols,
+                self.min_slice_rows, clip=self._slice_mean_clips)))
         # v0.5 (SPEC §9-A14): each series point carries a seasonal
         # phase. Date-labelled batches give exact phases; anything
         # else falls back to positional phases (batch index mod
@@ -2347,7 +2531,7 @@ class LayeredDetector:
     def _swap_pair_findings(
             self, mean_info: dict[tuple, tuple],
             stats: dict[tuple, float],
-            psi_flagged: dict[str, float] | None = None) -> list[Finding]:
+            psi_flagged=None) -> list[Finding]:
         """Swap pair recovery (v1.3, SPEC §9-A22): a localisation
         annotation on existing detections, not a new test, in two
         evidence tiers. Tier 1: for each flagged slice_mean slice
@@ -2374,10 +2558,10 @@ class LayeredDetector:
         slice -> PSI value for flagged target-column PSI gates
         findings on this frame."""
         out: list[Finding] = []
-        seen: set[tuple[str, str]] = set()
-        paired_slices: set[str] = set()
+        seen: set = set()
+        paired: set = set()
         anchors = [k for k, v in mean_info.items() if v[4]]
-        for key in sorted(anchors, key=lambda kv: str(kv[1])):
+        for key in sorted(anchors, key=lambda k: (str(k[1]), str(k[2]))):
             _, s_b, col = key
             z_b, d_b, scale_b, p_b, _ = mean_info[key]
             n_b = stats.get(("slice_volume", s_b, None), float("nan"))
@@ -2422,41 +2606,47 @@ class LayeredDetector:
                 continue
             s_a, d_a = best[2], best[3]
             pair = tuple(sorted((s_a, s_b), key=str))
-            if pair in seen:
+            if (pair, col) in seen:
                 continue
-            seen.add(pair)
-            paired_slices.update(pair)
+            seen.add((pair, col))
+            paired.update({(s_a, col), (s_b, col)})
             out.append(Finding(
                 layer=STATISTICAL, statistic="swap_pair", slice=None,
                 column=col, value=abs(d_a - d_b) / scale_b
                 if scale_b > 0 else float("nan"),
                 p_value=p_b, pair=pair, flagged=True))
-        # Tier 2 (gates evidence): exactly two slices with flagged
-        # target-column PSI, not already paired, mean deviations
-        # not contradictory.
-        if psi_flagged and len(psi_flagged) == 2:
+        # Tier 2 (gates evidence), per monitored column.
+        psi_by_col: dict = {}
+        if psi_flagged:
+            if all(isinstance(v, dict) for v in psi_flagged.values()):
+                psi_by_col = psi_flagged
+            else:
+                psi_by_col = {self.target_col: psi_flagged}
+        for col in sorted(psi_by_col, key=str):
+            flagged = psi_by_col[col]
+            if len(flagged) != 2:
+                continue
             (s_a, v_a), (s_b, v_b) = sorted(
-                psi_flagged.items(), key=lambda kv: str(kv[0]))
+                flagged.items(), key=lambda kv: str(kv[0]))
             pair = (s_a, s_b)
-            if pair not in seen and not (set(pair) & paired_slices):
-                def _z(s: str) -> float:
-                    info = mean_info.get(
-                        ("slice_mean", s, self.target_col))
-                    return info[0] if info is not None else 0.0
-                z_a, z_b = _z(s_a), _z(s_b)
-                contradictory = bool(
-                    z_a * z_b > 0.0
-                    and min(abs(z_a), abs(z_b)) >= 1.0)
-                if not contradictory:
-                    seen.add(pair)
-                    out.append(Finding(
-                        layer=GATES, statistic="swap_pair", slice=None,
-                        column=self.target_col, value=min(v_a, v_b),
-                        pair=pair, flagged=True))
+            if (pair, col) in seen or {(s_a, col), (s_b, col)} & paired:
+                continue
+            def _z(s: str, col=col) -> float:
+                info = mean_info.get(("slice_mean", s, col))
+                return info[0] if info is not None else 0.0
+            z_a, z_b = _z(s_a), _z(s_b)
+            contradictory = bool(z_a * z_b > 0.0
+                                 and min(abs(z_a), abs(z_b)) >= 1.0)
+            if not contradictory:
+                seen.add((pair, col))
+                out.append(Finding(
+                    layer=GATES, statistic="swap_pair", slice=None,
+                    column=col, value=min(v_a, v_b),
+                    pair=pair, flagged=True))
         return out
 
     def _temporal_findings(self, stats: dict[tuple, float],
-                           psi_flagged: dict[str, float] | None = None
+                           psi_flagged=None
                            ) -> list[Finding]:
         """Layer-2 findings under the temporal null (SPEC §9-A12):
         p-values are max-T adjusted against the *simulated* family
@@ -2566,6 +2756,51 @@ class LayeredDetector:
             warnings.append(
                 "Layer-2 statistics not monitored (calibration support, "
                 f"SPEC §9-A11/A12): {ineligible}")
+        if self._auto_mode and self.excluded_columns_:
+            warnings.append(
+                "columns excluded from Layer-2 monitoring: "
+                + "; ".join(f"{k} ({v})" for k, v in
+                            sorted(self.excluded_columns_.items())))
+        if self._auto_mode:
+            absent = [c for c in self._monitored_cols
+                      if c not in df.columns]
+            if absent:
+                warnings.append(
+                    "monitored columns absent in scored frame, not "
+                    f"monitored this batch: {absent}")
+            empty_cols = [c for c in self._monitored_cols
+                          if c in frame.numeric
+                          and not np.isfinite(frame.numeric[c]).any()]
+            if empty_cols:
+                warnings.append(
+                    "monitored columns with no finite values in "
+                    "scored frame, not monitored this batch: "
+                    f"{empty_cols}")
+            nan_keys = []
+            for (stat, sl, col), info in sorted(
+                    (self._l2_anchor or {}).items(),
+                    key=lambda kv: str(kv[0])):
+                if (stat != "slice_mean" or not info["eligible"]
+                        or col in empty_cols or col in absent
+                        or col not in frame.numeric):
+                    continue
+                vals = frame.numeric[col][frame.slices == sl]
+                if len(vals) and not np.isfinite(vals).any():
+                    nan_keys.append((sl, col))
+            if nan_keys:
+                warnings.append(
+                    "slice-columns with no finite values in "
+                    "scored frame, not monitored this batch: "
+                    f"{nan_keys}")
+        if self._auto_mode:
+            hot = {k: v for k, v in
+                   (getattr(self, "_l2_argmax_share", {}) or {}).items()
+                   if v > 0.25}
+            if hot:
+                warnings.append(
+                    "family contamination check: statistic(s) "
+                    "attain the family maximum in >25% of "
+                    f"calibration windows: {hot}")
         # v0.5 (SPEC §9-A14): an under-determined seasonal fit is a
         # disclosed state, surfaced on every score report while it
         # lasts — the offsets are fitted (shrunk, priced), never
@@ -2605,11 +2840,11 @@ class LayeredDetector:
         self._score_counter += 1
 
         stats = compute_stats(frame, self._meta, self._slice_labels,
-                              self.target_col, self.min_slice_rows,
+                              self._monitored_cols, self.min_slice_rows,
                               psi_min_slice_rows=self.psi_min_slice_rows,
                               median_min_slice_rows=self.median_min_slice_rows,
                               dup_min_slice_rows=self.dup_min_slice_rows,
-                              slice_mean_clip=self._slice_mean_clip)
+                              slice_mean_clip=self._slice_mean_clips)
         findings: list[Finding] = []
         # v2.1 (SPEC §9-A32): in temporal mode the
         # Layer-1 PSI / median gates price against the
@@ -2671,10 +2906,12 @@ class LayeredDetector:
         findings.extend(gates)
         # v1.3 (SPEC §9-A22): flagged target-column PSI gates are
         # the tier-2 evidence for swap pair recovery.
-        psi_flagged = {f.slice: f.value for f in gates
-                       if f.statistic == "psi" and f.flagged
-                       and f.slice is not None
-                       and f.column == self.target_col}
+        psi_flagged: dict = {}
+        for f in gates:
+            if (f.statistic == "psi" and f.flagged
+                    and f.slice is not None
+                    and f.column in self._monitored_cols):
+                psi_flagged.setdefault(f.column, {})[f.slice] = f.value
         stat_findings = self._statistical_findings(stats, psi_flagged)
         findings.extend(stat_findings)
         # v2.13 (SPEC §9-A44): the e-detector update —
@@ -3119,7 +3356,7 @@ class LayeredDetector:
         return out
 
     def _statistical_findings(self, stats: dict[tuple, float],
-                              psi_flagged: dict[str, float] | None = None
+                              psi_flagged=None
                               ) -> list[Finding]:
         """Layer-2 findings. In temporal mode (SPEC §9-A12) they come
         from the trend null; otherwise the v0.3 max-T rule (SPEC
@@ -3286,8 +3523,8 @@ class LayeredDetector:
         Window mode: (value - centre) / anchored scale over the
         same eligible family _l2_max_deviation screens on."""
         stats = slice_mean_volume(self._frame(df), self._slice_labels,
-                                  self.target_col, self.min_slice_rows,
-                                  clip=self._slice_mean_clip)
+                                  self._monitored_cols, self.min_slice_rows,
+                                  clip=self._slice_mean_clips)
         # v2.6 (SPEC §9-A37): the raw statistic values, kept
         # alongside the deviations — a guard re-baseline
         # records the accepted level in value units.
@@ -3417,8 +3654,8 @@ class LayeredDetector:
         statistic: sized for defect-sized deviations, far above the
         alpha firing threshold."""
         stats = slice_mean_volume(self._frame(df), self._slice_labels,
-                                  self.target_col, self.min_slice_rows,
-                                  clip=self._slice_mean_clip)
+                                  self._monitored_cols, self.min_slice_rows,
+                                  clip=self._slice_mean_clips)
         if self._temporal is not None:
             vals = [v for v in self._temporal_deviations(stats).values()
                     if np.isfinite(v)]
@@ -3688,8 +3925,8 @@ class LayeredDetector:
             series = [
                 slice_mean_volume(
                     self._frame(df), self._slice_labels,
-                    self.target_col, self.min_slice_rows,
-                    clip=self._slice_mean_clip)
+                    self._monitored_cols, self.min_slice_rows,
+                    clip=self._slice_mean_clips)
                 for df, _rep in buf]
             k, h = self.drift_guard_k, self.drift_guard_h
             for key in self._temporal_fit["keys"]:
@@ -3759,8 +3996,8 @@ class LayeredDetector:
         series = [
             slice_mean_volume(
                 self._frame(df), self._slice_labels,
-                self.target_col, self.min_slice_rows,
-                clip=self._slice_mean_clip)
+                self._monitored_cols, self.min_slice_rows,
+                clip=self._slice_mean_clips)
             for df, _rep in buf]
         steps: dict[str, dict] = {}
         for key in self._temporal_fit["keys"]:
@@ -4113,6 +4350,12 @@ class LayeredDetector:
         in ``admission_log_``."""
         if not self._fitted:
             raise RuntimeError("call fit() before admit()")
+        if self._auto_mode:
+            raise NotImplementedError(
+                "admit() is not supported when target_col is None "
+                "in v1 (admission/drift-guard trip rates were "
+                "calibrated at the single-column family size); "
+                "use frozen calibration or update()")
         # v2.16 (SPEC §9-A47): the re-anchor's
         # window — while it is open, retain this
         # batch's statistic summary and phase.
@@ -4131,8 +4374,8 @@ class LayeredDetector:
                 t_snap,
                 slice_mean_volume(
                     self._frame(df), self._slice_labels,
-                    self.target_col, self.min_slice_rows,
-                    clip=self._slice_mean_clip),
+                    self._monitored_cols, self.min_slice_rows,
+                    clip=self._slice_mean_clips),
                 int(self._phase_of(t_snap))
                 if self.seasonal_period > 0 else 0))
         # v2.9 (SPEC §9-A40): the start-up buffer —
@@ -4350,8 +4593,8 @@ class LayeredDetector:
                     del self._trailing_ts[:-w]
             if self._temporal is not None:
                 stats = slice_mean_volume(
-                    self._frame(df), self._slice_labels, self.target_col,
-                    self.min_slice_rows, clip=self._slice_mean_clip)
+                    self._frame(df), self._slice_labels, self._monitored_cols,
+                    self.min_slice_rows, clip=self._slice_mean_clips)
                 # v0.5 (SPEC §9-A14): the appended point's phase is
                 # fixed by cadence extrapolation BEFORE the append
                 # moves the anchor.

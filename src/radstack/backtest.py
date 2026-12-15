@@ -99,6 +99,13 @@ class BacktestConfig:
     # Extra LayeredDetector kwargs (n_windows, recalibrate_every, ...):
     detector_kwargs: dict = field(default_factory=dict)
 
+    def __post_init__(self):
+        if not self.partition_col or not self.target_col:
+            raise ValueError(
+                "backtest requires partition_col and a named "
+                "target_col (monitored column); auto-monitor "
+                "mode is not supported in backtest/CLI")
+
 
 # ------------------------------------------------------------------ batching
 

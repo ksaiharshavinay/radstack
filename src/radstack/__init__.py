@@ -10,7 +10,7 @@ from .accumulation import (AccumulationMonitor, AccumulationReport,
 from .detector import LayeredDetector
 from .types import Finding, ScoreReport
 
-__version__ = "2.24.0"
+__version__ = "2.25.0"
 __all__ = ["LayeredDetector", "Finding", "ScoreReport",
            "AccumulationMonitor", "AccumulationReport",
            "fisher_combined_p"]

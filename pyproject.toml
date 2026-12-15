@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "radstack"
-version = "2.24.0"
+version = "2.25.0"
 description = "Layered data-quality anomaly detection: deterministic gates (rules) over split-conformal slice monitoring with rolling calibration."
 readme = "README.md"
 license = { text = "Apache-2.0" }

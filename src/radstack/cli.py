@@ -154,6 +154,11 @@ def _cmd_backtest(args) -> int:
     if values.get("duplicate_keys") is not None:
         values["duplicate_keys"] = tuple(values["duplicate_keys"])
 
+    if not values.get("target_col"):
+        raise SystemExit(
+            "backtest requires --target-col (a named monitored "
+            "column); auto-monitor mode is not supported in "
+            "backtest/CLI")
     config = BacktestConfig(batch_col=batch_col, detector_kwargs=detector_kwargs,
                             **{k: v for k, v in values.items()
                                if k in BacktestConfig.__dataclass_fields__})

@@ -21,8 +21,18 @@ same-period random splits of one pool (exchangeable reference
 and deliveries); false-alarm rate on a real delivery stream
 with seasonality or mix drift is unmeasured, and frozen
 calibration accumulates any persistent reference offset. The
-0.001 threshold's union-bound justification assumed at most
-6 segments x 9 looks; many more segments need revalidation.
+0.001 threshold is unchanged in auto-monitor mode: p-values fed to
+Fisher are already max-T adjusted over the whole slice x
+column family, so to first order the family-level false-alarm
+rate does not grow with the number of monitored statistics
+(batches assumed independent); realised rates are measured,
+not assumed. Auto mode was measured on the same portfolio
+(2026-12-15, fresh splits): clean sequences 0/201 alarmed and
+doubling named the right (segment, column) by batch 2 in
+201/201, but a sustained +40% jump was detected in only 48.3%
+by batch 3 and 70.2% by batch 5, below the pre-registered bars
+and the single-column numbers above. Auto mode is discovery;
+name the column for sharper sustained monitoring.
 Only conformal (non-temporal) mode was measured; temporal
 mode p-values and e-detector stacking are unmeasured here.
 One monitor per stream; not thread-safe.
@@ -93,19 +103,20 @@ class AccumulationReport:
     """State of an accumulation sequence after one batch."""
 
     batches_seen: int
-    combined_p: dict[str, float]
+    combined_p: dict
     alarmed: bool = False
     # segments crossing the threshold on THIS batch (not
     # latched; use first_alarmed_segments for the alarm)
-    crossing_segments: list[str] = field(default_factory=list)
+    crossing_segments: list = field(default_factory=list)
     # latched first alarm (batch number and segments), if any
     alarm_batch: int | None = None
-    first_alarmed_segments: list[str] = field(default_factory=list)
+    first_alarmed_segments: list = field(default_factory=list)
     # known segments with no slice_mean p-value on this batch
     # (e.g. excluded by the thin-slice guards); never invented
-    missing_segments: list[str] = field(default_factory=list)
+    missing_segments: list = field(default_factory=list)
     # underlying per-batch report, when scored through observe()
     report: ScoreReport | None = None
+    key_kind: str = "slice"
 
 
 class AccumulationMonitor:
@@ -122,7 +133,8 @@ class AccumulationMonitor:
     """
 
     def __init__(self, detector=None, *, threshold: float = 0.001,
-                 horizon: int = 10, min_batches: int = 2):
+                 horizon: int = 10, min_batches: int = 2,
+                 key_kind: str | None = None):
         if not 0.0 < threshold < 1.0:
             raise ValueError("threshold must be in (0, 1)")
         if horizon < 2:
@@ -133,12 +145,21 @@ class AccumulationMonitor:
                 "evidence never alarms under the measured rule")
         if min_batches > horizon:
             raise ValueError("min_batches must not exceed horizon")
+        if key_kind is None:
+            key_kind = ("slice_column"
+                        if detector is not None
+                        and getattr(detector, "target_col", "x") is None
+                        else "slice")
+        if key_kind not in ("slice", "slice_column"):
+            raise ValueError(
+                "key_kind must be 'slice' or 'slice_column'")
+        self.key_kind = key_kind
         self.detector = detector
         self.threshold = float(threshold)
         self.horizon = int(horizon)
         self.min_batches = int(min_batches)
-        self._known: set[str] = set(
-            getattr(detector, "_slice_labels", None) or [])
+        self._known: set = set()
+        self._seed_known()
         self.reset()
 
     @property
@@ -162,14 +183,27 @@ class AccumulationMonitor:
                 "(extending the horizon changes the measured "
                 "false-alarm control)")
 
+    def _seed_known(self) -> None:
+        labels = getattr(self.detector, "_slice_labels", None) or []
+        if self.key_kind == "slice_column":
+            cols = getattr(self.detector, "monitored_columns_", None) or []
+            self._known |= {(s, c) for s in labels for c in cols}
+        else:
+            self._known |= set(labels)
+
+    def _key(self, finding):
+        if self.key_kind == "slice_column":
+            return (finding.slice, finding.column)
+        return finding.slice
+
     def reset(self) -> None:
         """Start a fresh sequence (same detector and config)."""
         self._batches_seen = 0
-        self._p_history: dict[str, list[float]] = {}
+        self._p_history: dict = {}
         self._alarm_batch: int | None = None
-        self._first_alarmed: list[str] = []
+        self._first_alarmed: list = []
 
-    def segment_state(self) -> dict[str, dict]:
+    def segment_state(self) -> dict:
         """Per-segment accumulated state, for inspection/demo."""
         return {
             seg: {
@@ -201,24 +235,40 @@ class AccumulationMonitor:
     def observe_report(self, report: ScoreReport) -> AccumulationReport:
         """Accumulate one already-scored batch."""
         self._check_horizon()
-        seen: dict[str, float] = {}
+        if self.key_kind == "slice":
+            cols_by_slice: dict = {}
+            for f in report.findings:
+                if (f.layer == "statistical"
+                        and f.statistic == "slice_mean"
+                        and f.slice is not None):
+                    cols_by_slice.setdefault(f.slice, set()).add(f.column)
+            multi = {k: v for k, v in cols_by_slice.items()
+                     if len(v) > 1}
+            if multi:
+                raise ValueError(
+                    "report has slice_mean findings for several "
+                    "columns per slice; construct the monitor "
+                    "with key_kind='slice_column' (or pass the "
+                    "auto-mode detector) to accumulate per "
+                    f"(slice, column): {multi}")
+        seen: dict = {}
         for f in report.findings:
             if (f.layer == "statistical"
                     and f.statistic == "slice_mean"
                     and f.slice is not None
                     and f.p_value is not None
                     and math.isfinite(f.p_value)):
-                if f.slice in seen:
+                key = self._key(f)
+                if key in seen:
                     raise ValueError(
                         f"duplicate slice_mean finding for segment "
-                        f"{f.slice!r} in one batch")
+                        f"{key!r} in one batch")
                 if not 0.0 <= float(f.p_value) <= 1.0:
                     raise ValueError(
                         f"invalid p-value for segment "
-                        f"{f.slice!r}: {f.p_value!r}")
-                seen[f.slice] = float(f.p_value)
-        self._known |= set(
-            getattr(self.detector, "_slice_labels", None) or [])
+                        f"{key!r}: {f.p_value!r}")
+                seen[key] = float(f.p_value)
+        self._seed_known()
         self._known |= set(seen)
         self._batches_seen += 1
         for seg, p in seen.items():
@@ -235,15 +285,16 @@ class AccumulationMonitor:
             # and multiple crossings are all reported, sorted
             # by combined p then name for determinism
             self._first_alarmed = sorted(
-                crossing, key=lambda s: (combined[s], s))
+                crossing, key=lambda s: (combined[s], str(s)))
         return AccumulationReport(
             batches_seen=self._batches_seen,
             combined_p=combined,
             alarmed=self._alarm_batch is not None,
             crossing_segments=sorted(
-                crossing, key=lambda s: (combined[s], s)),
+                crossing, key=lambda s: (combined[s], str(s))),
             alarm_batch=self._alarm_batch,
             first_alarmed_segments=list(self._first_alarmed),
-            missing_segments=sorted(self._known - set(seen)),
+            missing_segments=sorted(self._known - set(seen), key=str),
+            key_kind=self.key_kind,
             report=report,
         )

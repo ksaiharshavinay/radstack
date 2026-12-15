@@ -152,13 +152,27 @@ def _psi(frame_props: np.ndarray, ref_props: np.ndarray) -> float:
     return float(np.sum((p - r) * np.log(p / r)))
 
 
+def _monitored_set(target_col) -> set:
+    if target_col is None:
+        return set()
+    if isinstance(target_col, str):
+        return {target_col}
+    return set(target_col)
+
+
+def _clip_for(slice_mean_clip, name):
+    if isinstance(slice_mean_clip, dict):
+        return slice_mean_clip.get(name)
+    return slice_mean_clip
+
+
 def compute_stats(frame: FrameData, meta: dict[str, ColumnMeta],
-                  slice_labels: list[str], target_col: str,
+                  slice_labels: list[str], target_col,
                   min_slice_rows: int = 10,
                   psi_min_slice_rows: int = 10,
                   median_min_slice_rows: int = 10,
                   dup_min_slice_rows: int = 0,
-                  slice_mean_clip: tuple[float, float] | None = None
+                  slice_mean_clip=None
                   ) -> dict[tuple, float]:
     """All layer statistics for one frame.
 
@@ -246,7 +260,7 @@ def compute_stats(frame: FrameData, meta: dict[str, ColumnMeta],
             # median floor below — calibration (slice_mean_volume)
             # computes it at this support, and scoring must measure
             # the same yardstick.
-            if name == target_col:
+            if name in _monitored_set(target_col):
                 # v1.6 (SPEC §9-A26): the Layer-2 slice mean is
                 # the mean of the reference-winsorised values
                 # when clip bounds are supplied. The clipped
@@ -256,9 +270,9 @@ def compute_stats(frame: FrameData, meta: dict[str, ColumnMeta],
                 # v in place and silently winsorised the
                 # target column's median at score time, whose
                 # baseline and thresholds are calibrated raw).
-                vm = np.clip(v, slice_mean_clip[0],
-                             slice_mean_clip[1]) \
-                    if slice_mean_clip is not None else v
+                _clip = _clip_for(slice_mean_clip, name)
+                vm = np.clip(v, _clip[0], _clip[1]) \
+                    if _clip is not None else v
                 out[("slice_mean", s, name)] = (
                     float(np.mean(vm)) if len(vm) >= min_slice_rows
                     else float("nan"))
@@ -270,34 +284,42 @@ def compute_stats(frame: FrameData, meta: dict[str, ColumnMeta],
 
 
 def slice_mean_volume(frame: FrameData, slice_labels: list[str],
-                      target_col: str,
+                      target_col,
                       min_slice_rows: int = 10,
-                      clip: tuple[float, float] | None = None
+                      clip=None
                       ) -> dict[tuple, float]:
-    """The two Layer-2 statistics only — the cheap path used for the
+    """The Layer-2 statistics only — the cheap path used for the
     hundreds of calibration windows, where the full Layer-1 statistic set
     would be wasted work.
 
-    Keys: ("slice_mean", slice, target_col), ("slice_volume", slice, None).
+    Keys: ("slice_mean", slice, column) for each monitored column
+    (target_col may be a name, a sequence of names, or None/empty),
+    ("slice_volume", slice, None). clip may be one (lo, hi) tuple
+    or a {column: tuple|None} mapping.
     """
     out: dict[tuple, float] = {}
     n = len(frame)
     if n == 0:
         return out
-    target = frame.numeric.get(target_col)
+    cols = [target_col] if isinstance(target_col, str) else \
+        list(target_col or [])
     for s in slice_labels:
         mask = frame.slices == s
         k = int(mask.sum())
         out[("slice_volume", s, None)] = k / n
-        if target is None or k < min_slice_rows:
-            out[("slice_mean", s, target_col)] = float("nan")
-            continue
-        v = target[mask]
-        v = v[np.isfinite(v)]
-        if clip is not None:
-            v = np.clip(v, clip[0], clip[1])
-        out[("slice_mean", s, target_col)] = (
-            float(np.mean(v)) if len(v) >= min_slice_rows else float("nan"))
+        for col in cols:
+            target = frame.numeric.get(col)
+            if target is None or k < min_slice_rows:
+                out[("slice_mean", s, col)] = float("nan")
+                continue
+            v = target[mask]
+            v = v[np.isfinite(v)]
+            c = _clip_for(clip, col)
+            if c is not None:
+                v = np.clip(v, c[0], c[1])
+            out[("slice_mean", s, col)] = (
+                float(np.mean(v)) if len(v) >= min_slice_rows
+                else float("nan"))
     return out
 
 

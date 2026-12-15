@@ -96,6 +96,14 @@ class ScoreReport:
                 if f.flagged and f.pair is not None}
 
     @property
+    def flagged_slice_columns(self) -> set[tuple[str, str]]:
+        """(slice, column) pairs flagged by Layer-2 slice_mean."""
+        return {(f.slice, f.column) for f in self.findings
+                if f.layer == "statistical"
+                and f.statistic == "slice_mean" and f.flagged
+                and f.slice is not None and f.column is not None}
+
+    @property
     def flagged_slices(self) -> set[str]:
         """Slices flagged by any layer."""
         return self.flagged_by("gates") | self.flagged_by("statistical")

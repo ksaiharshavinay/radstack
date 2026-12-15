@@ -12,11 +12,13 @@ shows the mechanics and the output shape; it is not evidence
 about detection rates. See the README insurance section for the
 measured numbers and their limits.
 
-What happens: fit on the reference split, score one clean batch
-(expect no flags), then feed three batches where Area E's claim
-rate is doubled into AccumulationMonitor. One batch never alarms
-by design; the alarm needs accumulated evidence from batch 2
-onward.
+What happens: fit on the reference split with NO monitored
+column named, so every eligible numeric column is watched inside
+each Area segment. Score one clean batch (expect no flags), then
+feed three batches where Area E's claim rate is doubled into
+AccumulationMonitor. One batch never alarms by design; the alarm
+needs accumulated evidence from batch 2 onward, and it names
+both the segment and the column: ('E', 'ClaimNb').
 """
 from pathlib import Path
 
@@ -38,16 +40,16 @@ def main():
 
     det = LayeredDetector(
         partition_col="Area",      # slice / segment column
-        target_col="ClaimNb",      # numeric target monitored
+        # no monitored column named: all eligible numeric
+        # columns are watched; thin-slice guards default on
         window_size=2_500,         # demo batch size
-        l2_min_cal_events=30, l2_min_frame_rows=50,
-        l2_min_frame_events=25, l2_max_tail_ratio=5.0,
-        slice_mean_winsorise=False,  # count targets
         duplicate_keys=("policy_id",),
         keys_monitored=False,      # IDs are keys, not data to watch
     ).fit(reference)
     print(f"reference: {len(reference)} policies, "
           f"segments {sorted(reference['Area'].unique())}")
+    print(f"monitored columns: {det.monitored_columns_}")
+    print(f"excluded columns: {det.excluded_columns_}")
 
     report = det.score(clean)
     print(f"clean batch: {len(clean)} policies, "
@@ -57,11 +59,15 @@ def main():
     monitor = AccumulationMonitor(det)  # threshold 0.001, horizon 10
     for i, batch in enumerate(shifted, start=1):
         result = monitor.observe(batch)
+        p_e = result.combined_p.get(("E", "ClaimNb"))
         print(f"shifted batch {i}: alarmed={result.alarmed}, "
               f"first alarmed={result.first_alarmed_segments}, "
-              f"combined p for Area E="
-              f"{result.combined_p.get('E'):.3g}, "
-              f"missing segments={result.missing_segments}")
+              f"combined p for ('E', 'ClaimNb')="
+              f"{p_e:.3g}" if p_e is not None else
+              f"shifted batch {i}: alarmed={result.alarmed}, "
+              f"first alarmed={result.first_alarmed_segments}, "
+              f"('E', 'ClaimNb') not monitored, "
+              f"missing={result.missing_segments}")
 
 
 if __name__ == "__main__":
