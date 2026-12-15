@@ -13,7 +13,7 @@ finding neither alarms nor resets: R is capped
 at c and the alarm fires on the next reportable
 batch while R sits at c. The Irwin-Hall
 threshold and the episode hold are NOT built
-(blocked on design decisions; A48 item 2).
+(blocked on Harsha's decisions; A48 item 2).
 
 These tests pin:
   1. switch off = the A44 behaviour exactly

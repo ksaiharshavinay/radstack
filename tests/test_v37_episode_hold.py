@@ -1,6 +1,7 @@
 """v2.17 failing-first tests (SPEC §9-A48
-addendum): the episode hold, approved as design
-decision 1 after the COMP11 measurement.
+addendum): the episode hold, approved by
+Harsha's decision 1 (loop5-2026-12-06/
+decisions.md) after the COMP11 measurement.
 
 Design (Fable's rank 2): an ongoing episode
 counts as ONE alarm (the onset). After an
@@ -33,7 +34,7 @@ These tests pin:
      = inert;
   6. fit resets the set;
   7. duration tracking (A48 addendum 2,
-     the duration refinement): the episode's
+     Harsha's refinement): the episode's
      onset is logged, ongoing days are
      counted, and admission closes the
      episode with its duration in scored

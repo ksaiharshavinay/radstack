@@ -1,0 +1,5 @@
+reference: 12000 policies, segments ['A', 'B', 'C', 'D', 'E', 'F']
+clean batch: 2500 policies, any_flag=False, flagged slices=[]
+shifted batch 1: alarmed=False, first alarmed=[], combined p for Area E=0.0005, missing segments=[]
+shifted batch 2: alarmed=True, first alarmed=['E'], combined p for Area E=4.05e-06, missing segments=[]
+shifted batch 3: alarmed=True, first alarmed=['E'], combined p for Area E=3.54e-08, missing segments=[]

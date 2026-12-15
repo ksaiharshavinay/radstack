@@ -1,4 +1,4 @@
-# SPEC-CURRENT — radstack as it stands (v2.22.0, 2026-12-07)
+# SPEC-CURRENT — radstack as it stands (v2.24.0, 2026-12-15)
 
 This file is the consolidated current-state design of radstack:
 one coherent description of the system as shipped in v2.1.0
@@ -1565,6 +1565,9 @@ on the round-3 EGM drift report). Shared fixtures:
 
 ## 15. Version map
 
+v2.23 insurance guards (opt-in) -> v2.24 accumulation monitor (opt-in, §16, tests/test_accumulation.py).
+
+
 v0.1 gates + BH Layer 2 (SPEC §§1–8) → v0.2 budgeting and
 key-based duplicates (A8/A9) → v0.3 max-T Layer 2 (A11) →
 v0.4 temporal mode + screened admission (A12/A13) → v0.5
@@ -1635,3 +1638,27 @@ Evidence:
 `heldout-2026-12-03/REPORT-HELDOUT.md`; the wave-2
 held-out evaluation of v1.4.0:
 `heldout2-2026-12-03/REPORT-HELDOUT2.md`.
+
+
+## 16. Multi-batch accumulation monitor (v2.24, opt-in)
+
+`AccumulationMonitor` (src/radstack/accumulation.py) wraps a
+fitted detector without changing `score()` or any default. It
+Fisher-combines per-segment statistical `slice_mean` p-values
+over batches 1..t and alarms first at t>=2 when a segment's
+combined p <= 0.001, horizon 10 batches, exactly the rule
+measured in INSURANCE-MULTIBATCH-ACCUMULATION-2026-12-15.md
+(+40% sustained claim-frequency shift in a big segment:
+79.6% by batch 3, 93.0% by batch 5, median 2, clean
+sequences 0/201, wrong-segment 0). A segment needs at least
+`min_batches` (default 2) observed p-values of its own;
+missing/excluded segments are named, never invented. Beyond
+the horizon it refuses batches until `reset()`. Frozen
+calibration is default; rolling via admit()/update() between
+batches is caller-chosen, absorption beyond
+`recalibrate_every` (default 25) admitted batches unmeasured.
+v2.23 was the insurance thin-slice guards + winsorise opt-out
+(dashboard record; code version stayed 2.22.0), v2.24 ships
+accumulation. Do not claim swap, small segments, duplicates,
+exposure-adjusted frequency, other portfolios, or longer
+horizons.

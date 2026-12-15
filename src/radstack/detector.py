@@ -291,6 +291,25 @@ class LayeredDetector:
                  centre_kappa: float = 2.0,
                  l2_min_slice_rows: int = 100,
                  l2_max_atom: float = 0.90,
+                 # --- insurance thin-slice guards (2026-12-14,
+                 # opt-in, default off): slice_mean eligibility
+                 # by calibration/frame event support and frame
+                 # tail ratio. F1a cal events applies in both
+                 # modes; F1b frame support and F2 tail guard are
+                 # frame-mode only (temporal has A13). Events =
+                 # rows not at the modal row value, so continuous
+                 # targets count all rows and binary targets count
+                 # the minority class.
+                 l2_min_cal_events: float = 0,
+                 l2_min_frame_rows: float = 0,
+                 l2_min_frame_events: float = 0,
+                 l2_max_tail_ratio: float | None = None,
+                 # Opt-out of A26 reference winsorisation of
+                 # slice_mean. Default True (shipped behaviour).
+                 # Count targets: the [0.001,0.999] clip can sit
+                 # at 2 claims and truncate legitimate count
+                 # magnitude (freMTPL2 ClaimNb, 2026-12-14).
+                 slice_mean_winsorise: bool = True,
                  # --- v0.4: temporal Layer-2 mode + admission (SPEC §9-A12) ---
                  temporal_min_batches: int = 8,
                  temporal_window: int = 60,
@@ -344,7 +363,7 @@ class LayeredDetector:
                  # the cap instead of resetting it.
                  experimental_edetect_hold: bool = False,
                  # --- v2.17: episode hold (SPEC
-                 # §9-A48 addenda; design
+                 # §9-A48 addenda; Harsha's
                  # decision 1) — with the e-detector
                  # on: after an alarm the offending
                  # keys are out of control and raise
@@ -354,7 +373,7 @@ class LayeredDetector:
                  experimental_edetect_episode_hold: bool = False,
                  # --- v2.17: e-detector threshold
                  # override (SPEC §9-A48 addendum 2;
-                 # design decision 2: c = 36 at
+                 # Harsha's decision 2: c = 36 at
                  # confidence 0.05). None keeps the
                  # A44 threshold, 1/0.0747.
                  experimental_edetect_c: float | None = None,
@@ -520,6 +539,17 @@ class LayeredDetector:
         self.centre_kappa = centre_kappa
         self.l2_min_slice_rows = l2_min_slice_rows
         self.l2_max_atom = l2_max_atom
+        if min(l2_min_cal_events, l2_min_frame_rows,
+               l2_min_frame_events) < 0:
+            raise ValueError("l2 event/frame floors must be >= 0")
+        if l2_max_tail_ratio is not None and l2_max_tail_ratio <= 0:
+            raise ValueError("l2_max_tail_ratio must be > 0 or None")
+        self.l2_min_cal_events = l2_min_cal_events
+        self.l2_min_frame_rows = l2_min_frame_rows
+        self.l2_min_frame_events = l2_min_frame_events
+        self.l2_max_tail_ratio = l2_max_tail_ratio
+        self.slice_mean_winsorise = slice_mean_winsorise
+        self._fit_has_batches = False
         self.temporal_min_batches = temporal_min_batches
         self.temporal_window = temporal_window
         self.temporal_sim_draws = temporal_sim_draws
@@ -832,7 +862,7 @@ class LayeredDetector:
         # the buffer).
         _tv = frame.numeric[self.target_col]
         _tv = _tv[np.isfinite(_tv)]
-        if len(_tv) >= 1000:
+        if self.slice_mean_winsorise and len(_tv) >= 1000:
             _lo, _hi = np.quantile(_tv, [0.001, 0.999])
             self._slice_mean_clip = (float(_lo), float(_hi))
         else:
@@ -851,6 +881,13 @@ class LayeredDetector:
         # buffer — studentising scales, centre-uncertainty sds and
         # support eligibility are computed ONCE, here, and never
         # re-estimated from the rolling buffer.
+        # Frame guards are scoped out only when temporal mode
+        # actually starts; batch_col with too few batches stays in
+        # window mode and guards must still apply (Opus B4).
+        self._fit_has_batches = (
+            batch_labels is not None
+            and len(set(batch_labels.tolist()))
+            >= self.temporal_min_batches)
         windows = self._draw_l2_windows()
         self._calibration: dict[tuple, np.ndarray] | None = windows
         self._l2_anchor = self._compute_l2_anchor(windows)
@@ -1728,6 +1765,47 @@ class LayeredDetector:
                           f"(atom {atom:.2f} > {self.l2_max_atom})")
             elif scale <= 0:
                 reason = "zero calibration scale"
+            if reason is None and stat == "slice_mean" and (
+                    self.l2_min_cal_events > 0
+                    or self.l2_min_frame_rows > 0
+                    or self.l2_min_frame_events > 0
+                    or self.l2_max_tail_ratio is not None):
+                v_all = buf.numeric[self.target_col][buf.slices == s]
+                v_all = v_all[np.isfinite(v_all)]
+                if len(v_all):
+                    _, cnts = np.unique(v_all, return_counts=True)
+                    row_atom = float(cnts.max() / len(v_all))
+                else:
+                    row_atom = 1.0
+                cal_events = slice_rows * (1.0 - row_atom)
+                frame_rows = (slice_rows / max(n_buf, 1)) * self.window_size
+                frame_events = frame_rows * (1.0 - row_atom)
+                if (self.l2_min_cal_events > 0
+                        and cal_events < self.l2_min_cal_events):
+                    reason = (f"calibration events {cal_events:.1f} < "
+                              f"l2_min_cal_events {self.l2_min_cal_events}")
+                elif not self._fit_has_batches and (
+                        self.l2_min_frame_rows > 0
+                        and frame_rows < self.l2_min_frame_rows):
+                    reason = (f"expected frame slice rows "
+                              f"{frame_rows:.1f} < l2_min_frame_rows "
+                              f"{self.l2_min_frame_rows}")
+                elif not self._fit_has_batches and (
+                        self.l2_min_frame_events > 0
+                        and frame_events < self.l2_min_frame_events):
+                    reason = (f"expected frame events "
+                              f"{frame_events:.1f} < "
+                              f"l2_min_frame_events "
+                              f"{self.l2_min_frame_events}")
+                elif not self._fit_has_batches and (
+                        self.l2_max_tail_ratio is not None
+                        and len(a) >= 2 and scale > 0
+                        and float(np.std(a)) / scale
+                        > self.l2_max_tail_ratio):
+                    reason = (f"frame tail ratio "
+                              f"{float(np.std(a)) / scale:.2f} > "
+                              f"l2_max_tail_ratio "
+                              f"{self.l2_max_tail_ratio}")
             anchor[key] = {"eligible": reason is None, "reason": reason,
                            "scale": float(scale),
                            "sigma_centre": float(sigma_centre),
