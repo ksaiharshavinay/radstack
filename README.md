@@ -1,17 +1,21 @@
 # radstack
 
-**Column-check tools check the column. Radstack checks whether
-the column still behaves normally inside each group of rows, and
-names the group and column that broke.**
+**Give radstack one group column. It checks each group in a new
+batch against reference data and names the group that broke.**
 
-Radstack is a small Python package (v2.25.0) for checking each new
-batch of tabular data against clean reference data. It learns what
-normal looks like for each group, then flags the group whose numbers
-have moved. It uses classical statistics only, no ML model and no
-labelled training data.
+No monitored column needs to be named. Radstack watches the
+eligible numeric columns inside each group itself, so an alert
+names both the group and the number that moved, for example
+Area E and ClaimNb.
+
+Radstack is a small Python package (v2.25.0). It learns what
+normal looks like for each group from clean reference data, then
+flags the group whose numbers have moved in a new batch. It uses
+classical statistics only, no ML model and no labelled training
+data.
 
 Author: Sai Harsha Vinay Kudikala, independent researcher.
-Licence: Apache-2.0. Expect rough edges; limits are listed below.
+Licence: Apache-2.0. Limits are listed below.
 
 ## Try it in one minute
 
@@ -26,20 +30,20 @@ on 12,000 reference policies in six Area segments, scores a clean
 batch of 2,500 with no flags, then feeds batches where Area E's
 claim rate is doubled, with no monitored column named in advance.
 The alarm names Area E and ClaimNb at shifted batch 2.
-This shows the mechanics at demo scale; it is not detection-rate
-evidence.
+Demo scale only; not detection-rate evidence.
 
 ## Use it on your data
 
-No monitored column needs to be named in advance. This is the
-discovery mode: find what broke, then name that column for
-sharper sustained monitoring (see the insurance numbers).
+You give one thing: the group column, for example Area, region
+or plan. This is the discovery mode: find which group broke and
+which number moved, then name that number for sharper sustained
+monitoring (see the insurance numbers).
 
 ```python
 from radstack import LayeredDetector
 
 det = LayeredDetector(
-    partition_col="Area",     # slice column: the group-by
+    partition_col="Area",     # group column
     window_size=10_000,       # batch size scored at a time
 )
 det.fit(reference_df)         # clean reference data
@@ -64,8 +68,7 @@ and non-numeric columns. Use `monitor_cols=[...]` or
 `exclude_cols=[...]` to override the choice. Leave time-ordered
 columns out yourself; a clock column will look like a shift.
 Thin group-column combinations with too few events are excluded
-and named, not guessed at. Read related columns together: a
-claim-count alert with an exposure alert usually means volume
+and named, not guessed at. A claim-count alert with an exposure alert usually means volume
 moved, not claim rate.
 
 Naming one column still works, and is the sharper tool when you
@@ -76,28 +79,26 @@ det = LayeredDetector(partition_col="Area", target_col="ClaimNb",
                       window_size=10_000)
 ```
 
-Three column roles, because "column" does three jobs:
+What you give it:
 
-1. **Slice column** (`partition_col`, e.g. `Area`): groups the rows.
-   Each group is checked against its own reference.
-2. **Monitored column, optional** (`target_col`, e.g. `ClaimNb`):
-   the numeric column watched inside each group. Leave it out and
-   every eligible numeric column is watched. The parameter keeps
-   its old name for compatibility; it is not a label to predict.
-3. **Batch column** (optional, `batch_col="day"` in `fit`): which
-   delivery each row arrived in. It is the time axis, not checked.
-   Batch-column (temporal) mode and `admit()` need a named
-   monitored column in this version.
+- **Group column** (`partition_col`, e.g. `Area`): required. Each
+  group is checked against its own reference.
+- **Monitored column** (`target_col`, e.g. `ClaimNb`): optional.
+  Leave it out and every eligible numeric column inside each
+  group is watched. The parameter keeps its old name for
+  compatibility; it is not a label to predict.
+- **Batch column** (`batch_col="day"` in `fit`): optional, which
+  delivery each row arrived in. Batch-column (temporal) mode and
+  `admit()` need a named monitored column in this version.
 
-This is **slice level**, not row level and not only column level.
-No flag names an individual row; a single unusual row is evidence
-inside its group, never an alert by itself. A whole-column check can
-pass while one group's claim rate doubles, because the overall
-average moves only a little. Honest caveat: hand-written checks for
-every group can catch that too, if you know every group and
-threshold in advance and maintain them. Radstack learns each
-group's normal from reference rows and checks all groups together
-with a measured clean flag rate.
+Alerts are at **group level**. No flag names an individual row;
+one unusual row is evidence inside its group, never an alert by
+itself. One group's claim rate can double while the overall
+average moves only a little, so the group is the unit that
+matters. Hand-written checks for every group can catch that too,
+if you know every group and threshold in advance and maintain
+them; radstack learns each group's normal from reference rows
+and checks all groups together with a measured clean flag rate.
 
 ## How it checks: two layers
 
@@ -106,8 +107,8 @@ rate, column-shape shift (PSI), and slice-median shift, each
 against a threshold. Defaults: `duplicate_excess=0.005`,
 `psi_threshold=0.25`, `median_z_threshold=10.0`.
 
-PSI in plain words: does this column's shape still look like the
-reference shape? Near 0 means unchanged; larger means moved. The
+PSI in plain words: does this number's shape inside the group
+still look like the reference shape? Near 0 means unchanged. The
 catch: with flag budgeting on (the default), 0.25 is not the
 threshold a batch is compared against. At `fit`, radstack
 calibrates a threshold per column, slice and frame size so the PSI
@@ -118,7 +119,7 @@ clean budget. Every finding reports the threshold actually used.
 rows; below support floors the result is "no evidence", never a flag.
 
 **Layer 2, statistical (the only layer with a guarantee).**
-Per-group monitored-column means and group volume, tested
+Each group's watched-number means and group volume, tested
 together with adjusted p-values, flagged at `alpha=0.01` by
 default, under the null model in
 [SPEC-CURRENT.md](SPEC-CURRENT.md). With no column named, the
