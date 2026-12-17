@@ -1,4 +1,4 @@
-# SPEC-CURRENT — radstack as it stands (v2.25.0, 2026-12-15)
+# SPEC-CURRENT — radstack as it stands (v2.26.0, 2026-12-16)
 
 This file is the consolidated current-state design of radstack:
 one coherent description of the system as shipped in v2.1.0
@@ -1548,7 +1548,12 @@ the value-level mechanism, the absent-class
 fallback, the A39 season path) and
 `test_v33_edetector.py` (A44: the SR recursion,
 the restart, the Bonferroni batch p-value, the
-gate itself, the ACI-inert rule).
+gate itself, the ACI-inert rule),
+`test_accumulation.py` (v2.24 Fisher accumulation, §16),
+`test_v39_optional_target.py` (v2.25 auto-monitor, §17) and
+`test_pcusum_accumulation.py` (v2.26 opt-in p-CUSUM, §18;
+recorded-eval reproduction tests skip when the private eval
+data is not in the tree).
 Suite at
 v2.21.0: **224 passed + 3
 xfailed** (the xfails are strict markers on openly failed
@@ -1565,7 +1570,7 @@ on the round-3 EGM drift report). Shared fixtures:
 
 ## 15. Version map
 
-v2.23 insurance guards (opt-in) -> v2.24 accumulation monitor (opt-in, §16, tests/test_accumulation.py) -> v2.25 optional monitored column / auto-monitor mode (§17, tests/test_v39_optional_target.py).
+v2.23 insurance guards (opt-in) -> v2.24 accumulation monitor (opt-in, §16, tests/test_accumulation.py) -> v2.25 optional monitored column / auto-monitor mode (§17, tests/test_v39_optional_target.py) -> v2.26 opt-in p-CUSUM accumulation (§18, tests/test_pcusum_accumulation.py).
 
 
 v0.1 gates + BH Layer 2 (SPEC §§1–8) → v0.2 budgeting and
@@ -1730,3 +1735,79 @@ for compatibility and is not a prediction label.
   discovery, name the column for sustained monitoring. Fit
   93s vs 81s named-column on split 0; score 0.036s vs
   0.031s per 10,000-policy batch.
+
+
+## 18. Opt-in p-CUSUM accumulation (v2.26)
+
+`AccumulationMonitor(det, rule="p_cusum", cusum_calibration=cal)`
+keeps a per-key score S = max(0, S - ln(p) - 1) over Layer-2
+`slice_mean` p-values, alarming from batch 2 when S reaches the
+calibrated threshold h, horizon 10 by default. Keys are slice
+strings with a named column and (slice, column) tuples in auto
+mode. Default Fisher rule and `score()` are unchanged. Running
+both rules and reporting the first alarm is unmeasured and
+needs joint calibration.
+
+No threshold ships. `calibrate_cusum_threshold(clean_p_sequences,
+clean_budget=0.01, horizon=10)` derives h from clean sequences
+only, each exactly `horizon` batches of dicts or ScoreReports,
+or the caller supplies an own-validated threshold with
+provenance (unverified). The 100-sequence minimum at a 1%
+budget is a code floor, not a validated size: the passing
+measurements used 600 (insurance) and 384 (taxi) sequences
+resampled across 30 and 24 fits, and an earlier 200-sequence
+insurance round failed its clean bar (15/288 against 3%,
+verdict no help). The clean budget is not a guaranteed
+out-of-sample rate; the calibration object records an
+exchangeable bound (about 2% at the minimum n), and correlated
+same-fit sequences weaken it. Held-out clean rates were
+insurance named 7/600, auto 5/600, taxi named 4/384, auto
+3/384. Calibration and deployment must share fit
+configuration, batch size and key family; matching is the
+caller's job, the calibration records neither fit nor family,
+a family-size mismatch is undetected, and a family change
+silently invalidates h. Evidence calibrated across many fits
+and evaluated on fresh fits; single-fit calibration and
+building clean sequences from a real stream are unmeasured.
+Missing/None/NaN p-values freeze that key's score and are
+named in `missing_segments`; stale evidence can alarm when
+the key returns. String p-values are rejected. Two-sided
+p-values can alarm on direction flips. A persistent mild
+shift whose typical p stays above about 0.37 loses evidence
+each batch and may never alarm.
+
+Measured against cumulative Fisher calibrated on the same
+clean sequences (not shipped Fisher 0.001; that comparator is
+not in the package, no speed claim against the shipped
+default, whose clean counts were 0/288 insurance and 0/160
+taxi; realised strictness not proven equal). Clean counts are
+point estimates clustered in 12 insurance / 10 taxi fits, not
+demonstrated rates. Insurance (freMTPL2, Area E, 10,000-policy
+batches, 60,000 reference): mid-start +40% onset pooled batch
+4+7, caught by batch 10, 570/576 named and 553/576 auto
+against 507/576 and 429/576, gain concentrated at onset 7;
+clean p-CUSUM against cumulative 2/288 vs 1/288 named, 1/288
+vs 2/288 auto; sustained +40% tied by batch 5 (287/288 named
+at the ceiling, 280/288 auto) after trailing at batch 2
+(213/288 and 171/288 vs 253/288 and 226/288) and batch 3
+(269 and 232 vs 278 and 258); doubling 288/288 by batch 2.
+Per-mode bars were set after the failed first round, so only
+this round's fresh fits are confirmatory; verdict help in
+both modes. NYC yellow taxi January 2024 (payment_type
+groups, target slice "1" about 78% of rows, tip_amount,
+2,500-row batches, 30,000 reference), bars fixed before the
+run: mid-start +6% tip shift onset pooled batch 4+7 caught
+283/320 named and 242/320 auto against 222/320 and 122/320;
+clean 0/160 vs 0/160 named, 2/160 vs 0/160 auto (both in one
+fit, cluster upper bound 3.75%); doubling 160/160 by batch 2
+both modes, all rules. Taxi named sustained trailed at batch
+2 (55/160 vs 120/160), batch 3 (93 vs 139) and batch 5
+(137/160 vs 153/160), tied by batch 10, missing the pre-set
+sustained non-inferiority bar; pre-set verdict no help in
+named mode, help in auto mode, overall helps auto only.
+Taxi auto p-CUSUM raised 5 wrong-key first alarms on shifted
+data, comparators none. Claim ceiling: two datasets,
+same-period random splits, injected shifts, one big group
+each, horizon 10. Do not claim small segments, swap,
+duplicates, severity, temporal mode, longer horizons, a
+copied threshold, or a real-stream false-alarm rate.

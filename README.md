@@ -8,7 +8,7 @@ eligible numeric columns inside each group itself, so an alert
 names both the group and the number that moved, for example
 Area E and ClaimNb.
 
-Radstack is a small Python package (v2.25.0). It learns what
+Radstack is a small Python package (v2.26.0). It learns what
 normal looks like for each group from clean reference data, then
 flags the group whose numbers have moved in a new batch. It uses
 classical statistics only, no ML model and no labelled training
@@ -161,6 +161,68 @@ for batch_df in deliveries[:monitor.horizon]:
         break
 ```
 
+### Problems that start in the middle: p-CUSUM (opt-in, v2.26)
+
+Fisher accumulation mixes clean early batches with bad later
+batches, so a problem that starts in the middle can be diluted.
+The opt-in p-CUSUM rule gives recent batches more weight: bad
+batches build evidence, clean batches let it decay. In the
+tests below it caught more mid-start problems than a cumulative
+Fisher rule calibrated on the same clean sequences, but the
+pre-set verdict was not a blanket win: on taxi data it helped
+only with no column named, and with the column named the verdict
+was no help, because it was much slower when the problem was
+there from batch 1. That early delay is the price, and it lasts
+more than two batches: by batch 2 it trailed badly on both
+datasets (taxi named 55/160 against 120/160; insurance 213/288
+named and 171/288 no-column against 253/288 and 226/288), was
+still behind at batch 3, and on taxi with the column named was
+still behind at batch 5 (137/160 against 153/160), tying only
+by batch 10. Gross breaks are unaffected: doubling was caught
+by batch 2 in every sequence on both datasets. There is no
+shipped threshold. You must calibrate it on clean batch
+sequences from your own stream, with the same fit configuration,
+batch size and group family you will monitor. Matching those is
+your job; the tool does not check fit or family, and a family
+change silently invalidates the threshold.
+
+```python
+from radstack import AccumulationMonitor, calibrate_cusum_threshold
+
+# clean_p_sequences: a list of clean sequences, each exactly
+# horizon batches long; each batch is a {group: p_value} dict
+# (keys are (group, column) tuples with no column named) or a
+# ScoreReport, from clean deliveries only.
+cal = calibrate_cusum_threshold(clean_p_sequences,
+                                clean_budget=0.01, horizon=10)
+monitor = AccumulationMonitor(det, rule="p_cusum",
+                              cusum_calibration=cal, horizon=10)
+for batch_df in deliveries[:monitor.horizon]:
+    result = monitor.observe(batch_df)
+    if result.alarmed:
+        print(result.alarm_batch, result.first_alarmed_segments)
+        break
+```
+
+Calibration size, honestly: 100 sequences at the default 1%
+clean budget is a code-enforced minimum, not a validated size,
+and the budget is not a guaranteed false-alarm rate (the
+calibration records an out-of-sample bound of about 2% at that
+minimum). The passing tests below used 600 clean sequences
+(insurance) and 384 (taxi), resampled across many fits; an
+earlier insurance round with 200 sequences failed its clean
+bar (15/288 false alarms against a 3% bar, verdict no help).
+Building hundreds of clean 10-batch sequences from a real
+stream may not be possible, and that case is unmeasured.
+Default Fisher accumulation is unchanged when p-CUSUM is not
+used. Do not copy a threshold from another dataset; a copied
+threshold has no measured false-alarm rate on your stream, and
+a self-calibrated one has only the bound above, not a promise.
+A persistent mild shift whose typical p-value stays above
+about 0.37 loses evidence each batch and may never alarm;
+two-sided p-values can alarm on direction flips; a group that
+goes missing and returns can alarm on stale evidence.
+
 ## What the tests showed
 
 Held-out data it had never seen (wine, dry beans): zero false
@@ -193,6 +255,45 @@ in advance and well under the named-column numbers above. So:
 use no-column mode to discover what broke, then name the column
 for sharper sustained monitoring.
 
+p-CUSUM, measured against a cumulative Fisher rule calibrated
+on the same clean sequences (not the shipped 0.001 default;
+that calibrated comparator is not part of the package, and
+there is no claim about speed against the shipped default,
+whose clean rate was lower: 0/288 insurance and 0/160 taxi).
+Realised strictness of the two rules was not proven equal.
+Sequences are clustered in a small number of fits (12
+insurance, 10 taxi), so counts are not independent tries, and
+clean counts are point estimates, not demonstrated rates.
+Insurance portfolio as above, mid-start +40% claim-frequency
+jumps starting at batch 4 or 7, caught by batch 10 naming the
+right group: 570/576 with the column named and 553/576 with no
+column named, against 507/576 and 429/576 for cumulative
+Fisher; the gain was concentrated in the batch-7 starts.
+Clean false alarms, p-CUSUM against cumulative Fisher: 2/288
+against 1/288 named, 1/288 against 2/288 no-column. Sustained
++40% from batch 1 tied by batch 5 (287/288 named, 280/288
+no-column; the named tie is at the ceiling), after trailing at
+batches 2 and 3 as above. This round followed the failed
+200-sequence round; per-mode bars were set after that round,
+so only these fresh fits are confirmatory.
+NYC yellow taxi data (January 2024, payment-type groups, the
+largest group is about 78% of rows, 2,500-row batches), bars
+fixed before the run: mid-start +6% tip-amount shifts starting
+at batch 4 or 7, caught by batch 10, 283/320 named and 242/320
+no-column, against 222/320 and 122/320; clean false alarms
+0/160 against 0/160 named and 2/160 against 0/160 no-column
+(both in one fit; cluster upper bound 3.75%, above the 3%
+point-estimate bar). With the column named, p-CUSUM missed the
+pre-set sustained-shift bar (137/160 by batch 5 against
+153/160, tied 160/160 by batch 10), so the pre-set verdict in
+that mode was no help; with no column named it passed every
+bar, verdict help. Overall: helps auto (no-column) mode only
+on taxi, both modes on insurance in the second round. On taxi
+no-column, p-CUSUM also raised 5 wrong-group first alarms on
+shifted data where the comparators raised none. Both tests
+used same-period random splits and injected shifts in one big
+group each; real-stream false-alarm rates are unmeasured.
+
 ## Limits: do not claim these
 
 - Swap detection between similar segments: 0% on insurance data.
@@ -202,12 +303,22 @@ for sharper sustained monitoring.
 - Exposure-adjusted frequency, large-loss severity, other
   portfolios, countries, periods, or a real-stream false-alarm rate.
   Clean tests used same-period random splits of one pool.
+- p-CUSUM beyond its measured ceiling: two datasets, one big
+  injected group each, horizon 10, calibrated thresholds. Not
+  small segments, swap, duplicates, severity, temporal mode,
+  longer horizons, a copied threshold, or faster detection
+  than the shipped Fisher default. Mild persistent shifts may
+  never alarm (see above).
 
 The honest claim is narrower: big segments, big batches, gross
 breaks and doublings in one batch, moderate sustained shifts over
 a few batches with the column named, with a measured clean flag
 rate. No-column mode adds discovery across columns at a measured
-power cost on moderate shifts.
+power cost on moderate shifts. p-CUSUM adds mid-start detection
+against a calibrated cumulative Fisher comparator, at an
+early-batch delay cost, with calibration on your own clean
+sequences required; on taxi data that trade only passed its
+pre-set bars with no column named.
 
 ## Learn more
 
